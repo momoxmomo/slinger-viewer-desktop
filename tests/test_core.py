@@ -44,6 +44,31 @@ class Core(unittest.TestCase):
         self.assertIn('channelType="2">0x4400<', x)
         self.assertEqual(r.event, 0x587)
 
+    def test_wake(self):
+        p = recorder.magic("3C:07:71:00:00:01")
+        self.assertEqual((len(p), p[:12]), (102, b"\xff" * 6 + bytes.fromhex("3c0771000001")))
+        saved, calls, asleep = [], [], [True]
+        r = recorder.Recorder(lambda: "127.0.0.1:9", lambda: "3C:07:71:00:00:01", saved.append, lambda: calls.append("起こす"))
+
+        def request(path, body, action):
+            calls.append(action.partition("#")[2].strip('"'))
+            if asleep[0]:
+                raise recorder.Asleep("眠っている")
+            return "<Result>&lt;macAddress&gt;3C:07:71:00:00:02&lt;/macAddress&gt;" \
+                   "&lt;wirelessMacAddress&gt;00:00:00:00:00:00&lt;/wirelessMacAddress&gt;</Result>"
+
+        def wake(ip, port, mac):
+            asleep[0] = False
+            return True
+        r._request = request
+        old, recorder.wake = recorder.wake, wake
+        try:
+            r.press("X")
+        finally:
+            recorder.wake = old
+        self.assertEqual(calls, ["X_InputRemoteKey", "起こす", "X_InputRemoteKey", "X_GetPrivateIp"])
+        self.assertEqual(saved, ["3C:07:71:00:00:02"])
+
     def test_settings_ignore_broken(self):
         f = config_dir() / "settings.json"
         f.write_text('{"port": "x", "host": "1.2.3.4", "nazo": 1}', encoding="utf-8")

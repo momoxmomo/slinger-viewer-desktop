@@ -35,6 +35,7 @@ class Settings:
     data_saver: bool = False
     caching_ms: int = 1000
     recorder_host: str = ""
+    recorder_mac: str = ""   # 眠ったレコーダーを起こすのに使う。つながったときに自動で覚える
     # 画面の状態
     channel_band: str = "地デジ"
     collapsed: bool = False

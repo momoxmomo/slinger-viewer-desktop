@@ -145,8 +145,10 @@ def _channel(x: str) -> tuple[int, int]:
 
 
 class Recorder:
-    def __init__(self, get_host):
-        self._get_host = get_host
+    def __init__(self, get_host, get_mac=lambda: "", set_mac=lambda mac: None, waking=lambda: None):
+        """get_mac / set_mac: 起こす合図に使うMACの読み書き。waking: 起こし始めたときに呼ぶ"""
+        self._get_host, self._get_mac, self._set_mac, self._waking = get_host, get_mac, set_mac, waking
+        self._learned = False
 
     # -------------------------------------------------- 予約
     def reservations(self) -> list[Reservation]:
@@ -261,6 +263,34 @@ class Recorder:
         return html.unescape(m[1]) if m else ""
 
     def _http(self, path: str, body: bytes | None, action: str) -> str:
+        """電源を切ってしばらくたつと、レコーダーは受け口を閉じて眠る。そのときは起こしてから送り直す"""
+        try:
+            answer = self._request(path, body, action)
+        except Asleep:
+            ip, _, port = self._get_host().strip().partition(":")
+            mac = self._get_mac()
+            if not mac:
+                raise
+            self._waking()
+            if not wake(ip, int(port or 64220), mac):
+                raise Asleep("レコーダーを起こせませんでした。本体かリモコンで電源を入れてください") from None
+            answer = self._request(path, body, action)
+        if not self._learned:
+            self._learned = True
+            try:
+                self._learn_mac()
+            except Failure:
+                pass
+        return answer
+
+    def _learn_mac(self) -> None:
+        x = self._call(_CONTROL, "X_GetPrivateIp")
+        macs = [m for m in (_text(x, "macAddress"), _text(x, "wirelessMacAddress"))
+                if re.fullmatch(r"(?i)([0-9a-f]{2}:){5}[0-9a-f]{2}", m) and m != "00:00:00:00:00:00"]
+        if macs and ",".join(macs) != self._get_mac():
+            self._set_mac(",".join(macs))
+
+    def _request(self, path: str, body: bytes | None, action: str) -> str:
         host = self._get_host().strip()
         if not host:
             raise Failure("レコーダーのIPが未設定です(設定)")
@@ -281,7 +311,39 @@ class Recorder:
             reason = getattr(e, "reason", e)
             if isinstance(reason, TimeoutError):
                 raise Failure("レコーダーから応答がありません") from None
+            if isinstance(reason, ConnectionRefusedError):
+                raise Asleep("レコーダーが眠っています。本体かリモコンで電源を入れてください") from None
             raise Failure(f"レコーダーにつながりません: {reason}") from None
+
+
+class Asleep(Failure):
+    """受け口を閉じている(操作はまだ届いていないので、送り直してよい)"""
+
+
+def magic(mac: str) -> bytes:
+    """起こす合図(Wake on LAN)の中身"""
+    return b"\xff" * 6 + bytes.fromhex(mac.replace(":", "").replace("-", "")) * 16
+
+
+def wake(ip: str, port: int, macs: str, seconds: float = 45) -> bool:
+    """家のLANに起こす合図を送り、受け口が開くまで待つ。macs は「,」区切り(有線と無線)"""
+    to = (ip.rpartition(".")[0] + ".255", 9)
+    start = time.monotonic()
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        while (passed := time.monotonic() - start) < seconds:
+            if passed < 10:
+                for mac in macs.split(","):
+                    try:
+                        s.sendto(magic(mac), to)
+                    except OSError:
+                        pass
+            try:
+                socket.create_connection((ip, port), 2).close()
+                return True
+            except OSError:
+                time.sleep(1)
+    return False
 
 
 def _failure(status: int, code: int) -> Failure:

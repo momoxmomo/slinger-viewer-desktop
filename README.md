@@ -21,6 +21,7 @@ BDZ-EW510 と Windows 11 で確認しています。スマホ版は [slinger-vie
 4. レコーダーに断られるときは、レコーダーの「ホームサーバー設定」でこのPCを登録する
 
 - 映像を見られるのは同時に1台だけです
+- 電源を切ってしばらくたったレコーダーは接続を断ります。家のLANでは Wake on LAN で自動的に起こします(一度つながったあとから使えます)
 - Slinger のHTTPには認証がありません。ポートをインターネットに公開せず、外出先からは Tailscale などを使ってください
 - `config_SLINGBOXES_example.ini` は、通常用とデータ節約用の映像を切り替えるための Slinger の設定例です
 - 設定は `%APPDATA%\SlingerViewer`(Linux は `~/.config/SlingerViewer`)に保存されます

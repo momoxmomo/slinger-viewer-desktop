@@ -11,13 +11,13 @@ from . import recorder as rec
 from .channel_tab import ChannelTab, choose_channels
 from .channels import Channel, load_channels
 from .player import ASPECTS, Player, VideoWidget
-from .qt import QtCore, QtGui, QtWidgets
+from .qt import QtCore, QtGui, QtWidgets, Signal
 from .recorder_tab import RecorderTab
 from .remote_tab import KEYS, RemoteTab
 from .settings import Settings, config_dir
 from .ui import STYLE, Jobs, alert, button, confirm, palette
 
-VERSION = "3.2.1"
+VERSION = "3.3"
 Qt = QtCore.Qt
 K = Qt.Key
 SHORTCUTS = {K.Key_Up: "▲", K.Key_Down: "▼", K.Key_Left: "◄", K.Key_Right: "►", K.Key_Return: "決定", K.Key_Enter: "決定",
@@ -40,11 +40,15 @@ F11・ダブルクリック 全画面(Esc で戻る)
 
 
 class MainWindow(QtWidgets.QMainWindow):
+    waking = Signal()
+
     def __init__(self):
         super().__init__()
         self.settings = Settings.load()
         self.channels: list[Channel] = load_channels()
-        self.recorder = rec.Recorder(lambda: self.settings.recorder_host)
+        self.waking.connect(lambda: self.toast("レコーダーを起こしています…(15秒ほど)", 45_000))
+        self.recorder = rec.Recorder(lambda: self.settings.recorder_host, lambda: self.settings.recorder_mac,
+                                     lambda mac: setattr(self.settings, "recorder_mac", mac), self.waking.emit)
         self.jobs, self.route_jobs = Jobs(self), Jobs(self)
         self.token = 0
         self.setWindowTitle(f"SlingerViewer {VERSION}")
@@ -384,7 +388,7 @@ class SettingsDialog(QtWidgets.QDialog):
             except (OSError, ValueError) as e:
                 video = f"映像のサーバー: つながりません({e})"
             try:
-                return f"{video}\nレコーダー: {rec.Recorder(lambda: recorder).check()} につながりました"
+                return f"{video}\nレコーダー: {rec.Recorder(lambda: recorder, lambda: self.settings.recorder_mac).check()} につながりました"
             except rec.Failure as e:
                 return f"{video}\n{e}"
         self.jobs.run(job, self.result.setText, self.result.setText)
