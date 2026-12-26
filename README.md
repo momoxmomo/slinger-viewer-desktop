@@ -16,7 +16,7 @@ BDZ-EW510 と Windows 11 で確認しています。スマホ版は [slinger-vie
 ## 使い方
 
 1. Python 3.10以上(64bit)と [VLC](https://www.videolan.org/vlc/)(64bit)を入れる
-2. `run.bat` をダブルクリック(exe にするなら `build.bat`。Pop!_OS / Ubuntu は `bash linux/install.sh`、この版は Linux では未確認)
+2. `run.bat` をダブルクリック(exe にするなら `build.bat`。Linux の Fedora / Ubuntu 系は `bash linux/install.sh`。Fedora は先に RPM Fusion の登録が必要。Linux で Slinger の映像が出るかは未確認)
 3. 映像の下の帯の「設定」で、Slinger サーバーのIPを入れ、「レコーダーを自動で探す」を押す
 4. レコーダーに断られるときは、レコーダーの「ホームサーバー設定」でこのPCを登録する
 

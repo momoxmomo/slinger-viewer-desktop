@@ -17,7 +17,7 @@ from .remote_tab import KEYS, RemoteTab
 from .settings import Settings, config_dir
 from .ui import STYLE, Jobs, alert, button, confirm, palette
 
-VERSION = "3.3"
+VERSION = "3.4"
 Qt = QtCore.Qt
 K = Qt.Key
 SHORTCUTS = {K.Key_Up: "▲", K.Key_Down: "▼", K.Key_Left: "◄", K.Key_Right: "►", K.Key_Return: "決定", K.Key_Enter: "決定",
@@ -46,7 +46,7 @@ class MainWindow(QtWidgets.QMainWindow):
         super().__init__()
         self.settings = Settings.load()
         self.channels: list[Channel] = load_channels()
-        self.waking.connect(lambda: self.toast("レコーダーを起こしています…(15秒ほど)", 45_000))
+        self.waking.connect(lambda: self.toast("レコーダーを起こしています…(15秒ほど)", 15_000))
         self.recorder = rec.Recorder(lambda: self.settings.recorder_host, lambda: self.settings.recorder_mac,
                                      lambda mac: setattr(self.settings, "recorder_mac", mac), self.waking.emit)
         self.jobs, self.route_jobs = Jobs(self), Jobs(self)
@@ -60,6 +60,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.video.doubleClicked.connect(self.toggle_fullscreen)
         self.player = Player(self.video, self.settings)
         self.player.message.connect(self._player_message)
+        self.player.reconnect.connect(lambda: self.start_playback(again=True))
         self.status = QtWidgets.QLabel(wordWrap=True, alignment=Qt.AlignmentFlag.AlignCenter)
         self.status.setStyleSheet("background:#000; color:#fff; padding:8px;")
         self.status.hide()
@@ -122,7 +123,7 @@ class MainWindow(QtWidgets.QMainWindow):
         return w
 
     def _show_mute(self) -> None:
-        self.mute.setText("消音中" if self.settings.muted else "音あり")
+        self.mute.setText("消音中" if self.settings.muted else "音あり" if self.settings.volume else "音量0")
 
     def toggle_mute(self) -> None:
         self.settings.muted = not self.settings.muted
@@ -132,6 +133,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _set_volume(self, v: int) -> None:
         self.settings.volume = v
+        self._show_mute()
         self.player.apply()
 
     def _video_menu(self) -> None:
@@ -169,12 +171,14 @@ class MainWindow(QtWidgets.QMainWindow):
         m.exec(QtGui.QCursor.pos())
 
     # -------------------------------------------------- 映像
-    def start_playback(self) -> None:
+    def start_playback(self, _=False, again: bool = False) -> None:
         """自宅のサーバーに直接つながるか調べ、だめなら外出先用のIP(PCのTailscale経由)を使う"""
         self.token += 1
         token, s = self.token, self.settings
-        self.player.stop()
-        self._player_message("接続中…")
+        if not again:
+            self.player.stop()
+            self._player_message("接続中…")
+        wait = self.player.settle()
         hosts, port, path = [h.strip() for h in (s.host, s.away_host) if h.strip()], s.port, s.path()
 
         def job():
@@ -183,7 +187,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 try:
                     socket.create_connection((h, port), 2).close()
                     # Slingboxは同時に1つしか受けないので、前の接続が切れるのを待つ
-                    time.sleep(max(0.0, 2 - (time.monotonic() - begin)))
+                    time.sleep(max(0.0, wait - (time.monotonic() - begin)))
                     return f"http://{h}:{port}{path}"
                 except OSError:
                     continue
@@ -193,7 +197,9 @@ class MainWindow(QtWidgets.QMainWindow):
             if token != self.token:
                 return
             if url:
-                self.player.play(url)
+                self.player.play(url, again)
+            elif again:
+                self.player.failed()
             else:
                 self._player_message("映像のサーバーにつながりません。ネットと、「設定」のIPを確かめてください。\n"
                                      "外出先では、PCのTailscaleをオンにしてから「つなぎ直す」を押してください。")
@@ -207,7 +213,7 @@ class MainWindow(QtWidgets.QMainWindow):
     def _operate(self, job) -> None:
         """電源が切れていたら、入れるか尋ねてからやり直す。job が返した文は知らせる"""
         def first():
-            return job() if self.recorder.is_on() else False
+            return job() if self.recorder.surely_on() else False
 
         def done(result):
             if result is False:

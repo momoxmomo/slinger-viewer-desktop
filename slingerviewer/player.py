@@ -3,12 +3,15 @@ from __future__ import annotations
 
 import os
 import sys
+import tempfile
 import time
 
 from .qt import QtCore, QtGui, QtWidgets, Signal
 
+DELAYS = (3, 5, 10, 15, 20)   # つなぎ直す前の待ち(秒)。Slingboxは同時に1本だけなので、前の接続が切れるのを待つ
 STALL_S = 10      # 受信がこれだけ止まったら、つなぎ直す
-RETRIES = 5
+DARK_S = 20       # 真っ黒がこれだけ続いたら知らせる
+DARK_KBPS = 600   # 真っ黒な映像はデータがとても少ない(実測 約160、ふだんは約2000)
 ASPECTS = ["16:9", "4:3", "元のまま"]
 
 
@@ -63,6 +66,7 @@ class VideoWidget(QtWidgets.QFrame):
 
 class Player(QtCore.QObject):
     message = Signal(str)   # 画面に出す文(空=再生中)
+    reconnect = Signal()    # つなぎ先を調べ直して、もう一度 play してほしい
 
     def __init__(self, video: VideoWidget, settings):
         super().__init__(video)
@@ -74,13 +78,19 @@ class Player(QtCore.QObject):
         self._bytes = -1
         self._shown = None
         self._good_since = 0.0
+        self._closed = -99.0   # 最後に接続を切った時刻
+        self._dark_from = self._dark_bytes = self._dark_at = 0.0
+        self._dark = False
+        self._waiting = False   # つなぎ直すのを待っている(次に _start するまで見張らない)
+        self._again = QtCore.QTimer(self, singleShot=True)
+        self._again.timeout.connect(self.reconnect)
         self.mp = None
         if vlc is None:
             return
-        args = ["--no-video-title-show", "--no-sub-autodetect-file", "--quiet"]
+        args = ["--no-video-title-show", "--no-sub-autodetect-file", "--no-snapshot-preview", "--no-osd", "--quiet"]
         if sys.platform.startswith("linux"):
-            # Qt と VLC の X11 の取り合いを避け、GPU に頼らない映像出力にする
-            args += ["--no-xlib", "--vout=xcb_x11", "--avcodec-hw=none"]
+            # Qt と VLC の X11 の取り合いを避け、復号は GPU に頼らない
+            args += ["--no-xlib", "--avcodec-hw=none"]
         self.instance = vlc.Instance(args)
         self.mp = self.instance.media_player_new()
         self.mp.video_set_mouse_input(False)   # マウスとキーは Qt で受ける
@@ -90,13 +100,16 @@ class Player(QtCore.QObject):
         self.timer.timeout.connect(self._watch)
         self.timer.start(500)
 
-    def play(self, url: str) -> None:
-        self.url, self.want, self._tries = url, True, 0
+    def play(self, url: str, again: bool = False) -> None:
+        """again: 途切れたあとの自動のつなぎ直し"""
+        self.url, self.want = url, True
+        if not again:
+            self._tries = 0
         if self.mp is None:
             self._say(f"VLC が見つかりません。VLC(64bit)を入れてください\n{VLC_ERROR}")
             return
         _keep_awake(True)
-        self._start("接続中…")
+        self._start(self._retry_text() if again else "接続中…")
 
     def _start(self, text: str) -> None:
         if not self._embedded:
@@ -109,14 +122,24 @@ class Player(QtCore.QObject):
         self.mp.play()
         self._started = self._moved = time.monotonic()
         self._bytes, self._good_since = -1, 0.0
-        self._applied = False
+        self._applied = self._dark = self._waiting = False
+        self._dark_at = self._started
+        self._dark_bytes = self._dark_from = 0.0
         self._say(text)
 
     def stop(self) -> None:
-        self.want = False
+        self._again.stop()
+        self._waiting = False
         _keep_awake(False)
         if self.mp:
+            if self.want:
+                self._closed = time.monotonic()
             self.mp.stop()
+        self.want = False
+
+    def settle(self) -> float:
+        """前の接続が切れるまで、あと何秒待つとよいか"""
+        return max(0.0, 2 - (time.monotonic() - self._closed))
 
     def _say(self, text: str) -> None:
         if text != self._shown:
@@ -124,7 +147,7 @@ class Player(QtCore.QObject):
             self.message.emit(text)
 
     def _watch(self) -> None:
-        if not self.want:
+        if not self.want or self._waiting:
             return
         now, state = time.monotonic(), self.mp.get_state()
         media = self.mp.get_media()
@@ -138,7 +161,8 @@ class Player(QtCore.QObject):
             self._good_since = self._good_since or now
             if now - self._good_since > 30:   # しばらく映っていれば、数え直す
                 self._tries = 0
-            self._say("")
+            self._check_dark(now, stats.demux_read_bytes)
+            self._say("映像が真っ黒です。レコーダーの電源がオフかもしれません。\n(「リモコン」の「電源」で入れられます)" if self._dark else "")
         # 音は映像より遅れて始まることがあり、その前に決めた音量は効かないので、ずれていたら合わせ直す
         vol = self.mp.audio_get_volume()
         if state == vlc.State.Playing and vol >= 0 and (vol, bool(self.mp.audio_get_mute())) != (
@@ -149,16 +173,52 @@ class Player(QtCore.QObject):
         if ended or now - self._moved > (STALL_S if self._good_since else 25):
             self._retry()
 
+    def _check_dark(self, now: float, total: int) -> None:
+        """データがとても少ないときだけ、映像を1枚小さく写し取り、真っ黒かを確かめる"""
+        if now - self._dark_at < 5:
+            return
+        kbps = (total - self._dark_bytes) * 8 / 1000 / (now - self._dark_at)
+        self._dark_at, self._dark_bytes = now, total
+        if kbps > DARK_KBPS or not self._is_black():
+            self._dark, self._dark_from = False, 0.0
+            return
+        self._dark_from = self._dark_from or now
+        self._dark = now - self._dark_from >= DARK_S
+
+    def _is_black(self) -> bool:
+        path = os.path.join(tempfile.gettempdir(), f"slingerviewer_{os.getpid()}.png")
+        try:
+            if self.mp.video_take_snapshot(0, path, 64, 36) != 0:
+                return False
+            img = QtGui.QImage(path)
+            return not img.isNull() and all(img.pixelColor(x, y).lightness() < 40
+                                            for x in range(0, img.width(), 3) for y in range(0, img.height(), 3))
+        finally:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+
+    def _retry_text(self) -> str:
+        return f"映像が途切れたため、つなぎ直しています…({self._tries}回目)"
+
+    def failed(self) -> None:
+        """つなぎ直しで、サーバーが見つからなかった"""
+        self.want = True
+        self._retry()
+
     def _retry(self) -> None:
         self.mp.stop()
         self._tries += 1
-        if self._tries > RETRIES:
+        if self._tries > len(DELAYS):
             self.want = False
             _keep_awake(False)
             self._say("映像につながりませんでした。ネットとSlingerの起動を確かめて「つなぎ直す」を押してください。\n"
                       "(映像を見られるのは同時に1台だけです)")
             return
-        self._start(f"映像が途切れたため、つなぎ直しています…({self._tries}回目)")
+        self._waiting = True
+        self._say(self._retry_text())
+        self._again.start(DELAYS[self._tries - 1] * 1000)
 
     def apply(self) -> None:
         """音量・比率・音声のずれを、設定に合わせる"""

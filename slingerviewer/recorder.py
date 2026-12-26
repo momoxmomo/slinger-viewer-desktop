@@ -7,12 +7,11 @@ Video & TV SideView と同じ窓口(UPnP の X_ScheduledRecording / X_PvrControl
 from __future__ import annotations
 
 import html
+import http.client
 import re
 import select
 import socket
 import time
-import urllib.error
-import urllib.request
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
@@ -149,6 +148,7 @@ class Recorder:
         """get_mac / set_mac: 起こす合図に使うMACの読み書き。waking: 起こし始めたときに呼ぶ"""
         self._get_host, self._get_mac, self._set_mac, self._waking = get_host, get_mac, set_mac, waking
         self._learned = False
+        self._on_at = -99.0
 
     # -------------------------------------------------- 予約
     def reservations(self) -> list[Reservation]:
@@ -208,7 +208,13 @@ class Recorder:
 
     # -------------------------------------------------- 操作
     def is_on(self) -> bool:
-        return _text(self._call(_CONTROL, "X_GetPlayStatus"), "powerstatus") == "PowerOn"
+        on = _text(self._call(_CONTROL, "X_GetPlayStatus"), "powerstatus") == "PowerOn"
+        self._on_at = time.monotonic() if on else -99.0
+        return on
+
+    def surely_on(self) -> bool:
+        """10秒以内にオンと確かめていれば、調べ直さない(キーの続け押しを速くする)"""
+        return time.monotonic() - self._on_at < 10 or self.is_on()
 
     def power_on(self) -> None:
         """電源が切れていれば入れて、入るまで待つ"""
@@ -223,6 +229,8 @@ class Recorder:
         raise Failure("レコーダーの電源が入りませんでした")
 
     def press(self, name: str) -> None:
+        if name == "POWER":
+            self._on_at = -99.0
         self._call(_CONTROL, "X_InputRemoteKey", RemoteKey=name)
 
     def is_recording(self) -> bool:
@@ -299,21 +307,24 @@ class Recorder:
         headers = {"X-AV-Client-Info": 'av=5.0; mn="SlingerViewer";', "Connection": "close"}
         if body is not None:
             headers |= {"Content-Type": 'text/xml; charset="utf-8"', "SOAPACTION": action}
+        c = http.client.HTTPConnection(host, timeout=5)   # つなぐまでは5秒、答えは20秒まで待つ
         try:
-            with urllib.request.urlopen(urllib.request.Request(f"http://{host}{path}", body, headers), timeout=20) as r:
-                return r.read().decode("utf-8", "replace")
-        except urllib.error.HTTPError as e:
-            code = _number(e.read().decode("utf-8", "replace"), "errorCode")
-            raise _failure(e.code, code) from None
+            c.connect()
+            c.sock.settimeout(20)
+            c.request("GET" if body is None else "POST", path, body, headers)
+            r = c.getresponse()
+            answer = r.read().decode("utf-8", "replace")
+            if r.status >= 400:
+                raise _failure(r.status, _number(answer, "errorCode"))
+            return answer
         except (TimeoutError, socket.timeout):
             raise Failure("レコーダーから応答がありません") from None
-        except (OSError, ValueError) as e:
-            reason = getattr(e, "reason", e)
-            if isinstance(reason, TimeoutError):
-                raise Failure("レコーダーから応答がありません") from None
-            if isinstance(reason, ConnectionRefusedError):
+        except (OSError, ValueError, http.client.HTTPException) as e:
+            if isinstance(e, ConnectionRefusedError):
                 raise Asleep("レコーダーが眠っています。本体かリモコンで電源を入れてください") from None
-            raise Failure(f"レコーダーにつながりません: {reason}") from None
+            raise Failure(f"レコーダーにつながりません: {e}") from None
+        finally:
+            c.close()
 
 
 class Asleep(Failure):
@@ -361,9 +372,15 @@ def find() -> str | None:
     ask = ("M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 2\r\n"
            f"ST: {_SCHEDULE[0]}\r\n\r\n").encode()
     try:
-        mine = socket.gethostbyname_ex(socket.gethostname())[2]
+        mine = [ip for ip in socket.gethostbyname_ex(socket.gethostname())[2] if not ip.startswith("127.")]
     except OSError:
         mine = []
+    try:   # Linux では上で自分のIPが出ないことがあるので、ふだん使う口も加える
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("239.255.255.250", 1900))
+            mine = list(dict.fromkeys(mine + [s.getsockname()[0]]))
+    except OSError:
+        pass
     socks = []
     try:
         # PCには回線の口が複数ある(仮想ネットワークなど)ので、全部の口から探す
