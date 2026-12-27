@@ -17,7 +17,7 @@ from .remote_tab import KEYS, RemoteTab
 from .settings import Settings, config_dir
 from .ui import STYLE, Jobs, alert, button, confirm, palette
 
-VERSION = "3.4"
+VERSION = "3.6.1"
 Qt = QtCore.Qt
 K = Qt.Key
 SHORTCUTS = {K.Key_Up: "▲", K.Key_Down: "▼", K.Key_Left: "◄", K.Key_Right: "►", K.Key_Return: "決定", K.Key_Enter: "決定",
@@ -232,10 +232,29 @@ class MainWindow(QtWidgets.QMainWindow):
         self._operate(lambda: self.recorder.press(KEYS[label]))
 
     def press_power(self) -> None:
-        """録画中か、録画中か確かめられないときは、切る前に尋ねる"""
+        """切れていれば入れるか尋ねる。録画中か、録画中か確かめられないときは、切る前に尋ねる"""
+        if getattr(self, "_power_busy", False):   # 確認に数秒かかるので、その間の連打は受け付けない
+            return
+        self._power_busy = True
+        self.toast("電源の状態を確認しています…")
+
+        def free(message=None):
+            self._power_busy = False
+            if message:
+                self.toast(message)
+
         def off():
             self.recorder.press("POWER")
-            return "電源を切りました"
+            for _ in range(8):   # 切り替わりに約4秒かかるので、切れたのを確かめてから知らせる
+                time.sleep(1)
+                if not self.recorder.is_on():
+                    return "電源を切りました"
+            return "電源の信号を送りましたが、まだ電源が入っています"
+
+        def send():
+            self._power_busy = True
+            self.toast("電源を切っています…")
+            self.jobs.run(off, free, free)
 
         def check():
             if not self.recorder.is_on():
@@ -246,11 +265,12 @@ class MainWindow(QtWidgets.QMainWindow):
                 return "録画中かどうか確かめられませんでした。"
 
         def done(state):
+            free()
             if state == "off":
                 self._operate(lambda: "")
             elif not state or confirm(self, "電源を切りますか?", state, "切る"):
-                self.jobs.run(off, self.toast, self.toast)
-        self.jobs.run(check, done, self.toast)
+                send()
+        self.jobs.run(check, done, free)
 
     def tune(self, ch: Channel) -> None:
         self.toast(f"{ch.name} に切り替えています…", 15_000)

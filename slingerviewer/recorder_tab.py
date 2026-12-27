@@ -16,6 +16,14 @@ Qt = QtCore.Qt
 ROLE = Qt.ItemDataRole.UserRole
 
 
+def _key(r) -> tuple:
+    return ("r", r.channel, r.start) if isinstance(r, Reservation) else ("t", r.dest, r.id)
+
+
+def _deletable(r) -> bool:
+    return isinstance(r, Reservation) or not (r.protected or r.recording)
+
+
 class RecorderTab(QtWidgets.QWidget):
     def __init__(self, main):
         super().__init__()
@@ -25,13 +33,20 @@ class RecorderTab(QtWidgets.QWidget):
         self.loaded = False
         self.tried = 0.0
         self.recordings: list[Recording] | None = None
-        self.disks = ""
         self.opened: set = set()
+        self.selecting = False       # 複数選択して削除するモード
+        self.picked: set = set()
+        self.matched: list = []      # いまのページと絞り込みに当てはまる項目
 
         bar = QtWidgets.QHBoxLayout()
         bar.setContentsMargins(8, 6, 8, 6)
         bar.addWidget(Segments(["予約", "おまかせ", "録画"], self.page, self._set_page))
+        # 内蔵HDDと外付けの残り。切り替えの右横に出す
+        self.space = QtWidgets.QLabel()
+        self.space.setStyleSheet("color:#aab0ba; font-size:11px; padding-left:8px;")
+        bar.addWidget(self.space)
         bar.addStretch(1)
+        bar.addWidget(button("選択", lambda: self.select_mode(not self.selecting), flat=True))
         bar.addWidget(button("更新", self.load, flat=True))
         self.info = QtWidgets.QLabel()
         self.info.setStyleSheet("color:#aab0ba; padding:0 12px 6px;")
@@ -61,6 +76,16 @@ class RecorderTab(QtWidgets.QWidget):
         v.setContentsMargins(0, 0, 0, 0)
         v.setSpacing(0)
         v.addLayout(bar)
+        self.select_bar = QtWidgets.QWidget()
+        pick = QtWidgets.QHBoxLayout(self.select_bar)
+        pick.setContentsMargins(12, 0, 8, 6)
+        self.picked_count = QtWidgets.QLabel()
+        pick.addWidget(self.picked_count, 1)
+        pick.addWidget(button("すべて", lambda: self._toggle([r for r in self.matched if _deletable(r)]), flat=True))
+        pick.addWidget(button("削除", self._delete_picked, flat=True))
+        pick.addWidget(button("やめる", lambda: self.select_mode(False), flat=True))
+        self.select_bar.hide()
+        v.addWidget(self.select_bar)
         for w in (self.info, self.filter, self.message):
             v.addWidget(w)
         v.addWidget(self.tree, 1)
@@ -73,6 +98,7 @@ class RecorderTab(QtWidgets.QWidget):
     def _set_page(self, page: str) -> None:
         self.page = page
         self.message.clear()
+        self.select_mode(False)
         self.draw()
         self.load()
 
@@ -102,6 +128,11 @@ class RecorderTab(QtWidgets.QWidget):
         def add(parent, r):
             item = QtWidgets.QTreeWidgetItem(parent, [self._describe(r)])
             item.setData(0, ROLE, r)
+            if self.selecting:
+                item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsUserCheckable)   # 切り替えは行のクリックで行う
+                item.setCheckState(0, Qt.CheckState.Checked if _key(r) in self.picked else Qt.CheckState.Unchecked)
+                if not _deletable(r):
+                    item.setData(0, Qt.ItemDataRole.CheckStateRole, None)
         if recorded:
             words = [fold(w) for w in self.search.text().split()]
             genre = self.genre.currentData()
@@ -119,10 +150,15 @@ class RecorderTab(QtWidgets.QWidget):
                     f"{rec.series_title(items[0].title)}({len(items)})\n{days[0].month}/{days[0].day}〜{days[1].month}/{days[1].day}"
                     f"  {self._name(items[0].channel)}" + (f"・未視聴 {new}" if new else "")])
                 g.setData(0, ROLE, key)
+                if self.selecting and (can := [_key(r) for r in items if _deletable(r)]):
+                    n = sum(k in self.picked for k in can)
+                    g.setFlags(g.flags() & ~Qt.ItemFlag.ItemIsUserCheckable)
+                    g.setCheckState(0, Qt.CheckState.Unchecked if not n else
+                                    Qt.CheckState.Checked if n == len(can) else Qt.CheckState.PartiallyChecked)
                 for r in items:
                     add(g, r)
                 g.setExpanded(key in self.opened)
-            self.info.setText(f"{len(hits)}件   {self.disks}" if ready else "")
+            self.info.setText(f"{len(hits)}件" if ready else "")
         else:
             hits = [r for r in self.reservations if r.auto == (self.page == "おまかせ")]
             for r in hits:
@@ -130,6 +166,8 @@ class RecorderTab(QtWidgets.QWidget):
             self.info.setText((f"{len(hits)}件" + ("   レコーダーが自動で入れた予約" if self.page == "おまかせ" else ""))
                               if ready else "")
         self.tree.blockSignals(False)
+        self.matched = hits
+        self.picked_count.setText(f"{len(self._targets())}件を選択中")
         self.tree.verticalScrollBar().setValue(at)
         if ready:
             self.message.setText("" if hits else "ありません")
@@ -137,6 +175,16 @@ class RecorderTab(QtWidgets.QWidget):
 
     def _clicked(self, item) -> None:
         r = item.data(0, ROLE)
+        if self.selecting:
+            if isinstance(r, (Reservation, Recording)):
+                if _deletable(r):
+                    self._toggle([r])
+                else:
+                    self.main.toast("保護中や録画中の番組は削除できません")
+            else:   # シリーズの行は中身をまとめて選ぶ。開くのは左の矢印で
+                self._toggle([item.child(i).data(0, ROLE) for i in range(item.childCount())
+                              if _deletable(item.child(i).data(0, ROLE))])
+            return
         if isinstance(r, Reservation):
             self.edit(r)
         elif isinstance(r, Recording):
@@ -144,7 +192,78 @@ class RecorderTab(QtWidgets.QWidget):
         else:
             item.setExpanded(not item.isExpanded())
 
+    # -------------------------------------------------- 複数選択して削除
+    def select_mode(self, on: bool) -> None:
+        if on == self.selecting:
+            return
+        self.selecting, self.picked = on, set()
+        self.select_bar.setVisible(on)
+        self.draw()
+
+    def _toggle(self, items: list) -> None:
+        """全部選ばれていれば外し、そうでなければ全部選ぶ"""
+        keys = {_key(r) for r in items}
+        if keys <= self.picked:
+            self.picked -= keys
+        else:
+            self.picked |= keys
+        self.draw()
+
+    def _targets(self) -> list:
+        """消す対象。絞り込みで隠れている分は含めない"""
+        return [r for r in self.matched if _key(r) in self.picked and _deletable(r)]
+
+    def _delete_picked(self) -> None:
+        items = self._targets()
+        if not items:
+            self.main.toast("削除する番組を選んでください")
+            return
+        lines = "\n".join(f"・{span(r.start, r.seconds)} {r.title}" for r in items[:8])
+        if len(items) > 8:
+            lines += f"\nほか{len(items) - 8}件"
+        recorded = isinstance(items[0], Recording)
+        if recorded:
+            lines += "\n\n元に戻せません。"
+        elif any(r.recording for r in items):
+            lines += "\n\nいま録画中の予約も含まれています。"
+        if not confirm(self, f"{'録画' if recorded else '予約'}{len(items)}件を削除しますか?", lines, "削除する"):
+            return
+        self.select_mode(False)
+        self.main.toast(f"{len(items)}件を削除しています…", 600_000)
+
+        def job():
+            done, errors = 0, []
+            for r in items:
+                try:
+                    self.recorder.cancel(r) if isinstance(r, Reservation) else self.recorder.delete_checked(r)
+                    done += 1
+                except Exception as e:  # noqa: BLE001
+                    errors.append(f"{r.title}: {e}")
+                    # つながらないときは、残りを試さずにやめる
+                    if not isinstance(e, rec.Failure) or not e.code:
+                        break
+            return done, errors
+
+        def finished(result):
+            done, errors = result
+            if errors:
+                self.main.toast("")
+                alert(self, "削除できないものがありました",
+                      f"{len(items)}件中{done}件を削除しました。\n\n" + "\n".join(errors[:8]))
+            else:
+                self.main.toast(f"{done}件を削除しました")
+            self.load()
+        self.jobs.run(job, finished, lambda e: (self._error("削除できませんでした", e), self.load()))
+
+    def _load_space(self) -> None:
+        """残りの容量。読めなくても一覧の邪魔はしない。外付けがつながっていなければ内蔵だけ出す"""
+        def job():
+            found = ((name, self.recorder.free_mb(dest)) for dest, name in ((rec.HDD, "HDD"), (rec.USB, "外付け")))
+            return "\n".join(f"{name} 残り {free / 1000:.1f}GB" for name, free in found if free is not None)
+        self.jobs.run(job, self.space.setText)
+
     def load(self) -> None:
+        self._load_space()
         if self.page != "録画":
             self.load_reservations()
             return
@@ -152,21 +271,19 @@ class RecorderTab(QtWidgets.QWidget):
             self._note("レコーダーから読み込んでいます…")
 
         def job():
-            found, space = [], []
-            for dest, name in ((rec.HDD, "HDD"), (rec.USB, "USB")):
-                free = self.recorder.free_mb(dest)
-                if free is not None:
+            found = []
+            for dest in (rec.HDD, rec.USB):
+                if self.recorder.free_mb(dest) is not None:
                     found += self.recorder.recordings(dest)
-                    space.append(f"{name} 残り{free / 1000:.1f}GB")
-            return sorted(found, key=lambda r: -r.start), " / ".join(space)
+            return sorted(found, key=lambda r: -r.start)
 
         def done(result):
-            self.recordings, self.disks = result
+            self.recordings = result
             self.draw()
         self.jobs.run(job, done, self._failed)
 
     def load_reservations(self, quiet: bool = False) -> None:
-        """番組表に印を出すためにも呼ばれる。quiet なら、失敗しても知らせず、1分以内なら読み直さない"""
+        """quiet なら、失敗しても知らせず、1分以内なら読み直さない"""
         if quiet and time.time() - self.tried < 60:
             return
         self.tried = time.time()

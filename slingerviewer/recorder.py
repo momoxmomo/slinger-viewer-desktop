@@ -11,6 +11,7 @@ import http.client
 import re
 import select
 import socket
+import sys
 import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -34,6 +35,20 @@ def span(start: int, seconds: int) -> str:
     """例: 12/25(金) 21:00〜22:00"""
     a, b = (datetime.fromtimestamp(t, JST) for t in (start, start + seconds))
     return f"{a.month}/{a.day}({'月火水木金土日'[a.weekday()]}) {a.hour}:{a.minute:02d}〜{b.hour}:{b.minute:02d}"
+
+
+def _genre(x: str) -> int:
+    """ジャンルを GENRES の番号にする。分からなければ -1。
+
+    type="4" はCS放送だけの表(0番台スポーツ、1番台洋画、2番台邦画)で、ふつうの表とは番号の意味が違う。
+    """
+    m = re.search(r"<genreID([^>]*)>(\d+)</genreID>", x)
+    if not m:
+        return -1
+    major = int(m[2]) // 16
+    if 'type="4"' not in m[1]:
+        return major
+    return {0: 1, 1: 6, 2: 6}.get(major, -1)
 
 
 class Failure(Exception):
@@ -143,6 +158,21 @@ def _channel(x: str) -> tuple[int, int]:
     return (int(m[1]), int(m[2], 16)) if m else (0, 0)
 
 
+def client_name() -> str:
+    """レコーダーの「登録機器一覧」に出る名前。どの機器か分かるよう、PCの名前(Linuxは機種名)を付ける"""
+    name = ""
+    if sys.platform.startswith("linux"):   # ホスト名は「fedora」などのままで、見分けられないことがある
+        try:
+            with open("/sys/class/dmi/id/product_version", encoding="ascii") as f:
+                name = f.read()
+        except (OSError, ValueError):
+            pass
+        if not re.search(r"[A-Za-z]{3}", name) or re.search(r"(?i)o\.e\.m|default|not |none|version", name):
+            name = ""
+    name = re.sub(r"[^A-Za-z0-9 ._-]", "", name or socket.gethostname()).strip()[:24]
+    return f"SlingerViewer {name}".strip()
+
+
 class Recorder:
     def __init__(self, get_host, get_mac=lambda: "", set_mac=lambda mac: None, waking=lambda: None):
         """get_mac / set_mac: 起こす合図に使うMACの読み書き。waking: 起こし始めたときに呼ぶ"""
@@ -174,13 +204,23 @@ class Recorder:
         """新しい順"""
         return sorted((Recording(
             i, _text(x, "title"), _start(x), _number(x, "scheduledDuration"), _channel(x), dest,
-            _number(x, "genreID") // 16, _text(x, "titleProtectFlag") == "1", _text(x, "titleNewFlag") == "1",
+            _genre(x), _text(x, "titleProtectFlag") == "1", _text(x, "titleNewFlag") == "1",
             _text(x, "recordingFlag") == "1")
             for i, x in self._items("X_GetTitleList", "" if dest == HDD else f'recordDestinationID="{dest}"')),
             key=lambda r: -r.start)
 
     def delete(self, t: Recording) -> None:
         self._call(_SCHEDULE, "X_DeleteTitle", TitleID=t.id)
+
+    def delete_checked(self, t: Recording) -> None:
+        """まとめて消すとき用。番号がずれていても別の番組を消さないよう、直前に一覧を読み直して照合する"""
+        now = next((x for x in self.recordings(t.dest)
+                    if x.channel == t.channel and x.start == t.start and x.title == t.title), None)
+        if not now:
+            raise Failure("この録画はもうありません", 804)
+        if now.protected or now.recording:
+            raise Failure("保護中か録画中です", 1)
+        self.delete(now)
 
     def protect(self, t: Recording, on: bool) -> None:
         self._update(t, f"<titleProtectFlag>{int(on)}</titleProtectFlag>")
@@ -208,6 +248,7 @@ class Recorder:
 
     # -------------------------------------------------- 操作
     def is_on(self) -> bool:
+        # 電源を切った直後は、つながっても答えないことがある。調べるだけなので、早めにあきらめて起こし直してよい
         on = _text(self._call(_CONTROL, "X_GetPlayStatus"), "powerstatus") == "PowerOn"
         self._on_at = time.monotonic() if on else -99.0
         return on
@@ -224,7 +265,7 @@ class Recorder:
         for _ in range(20):
             time.sleep(1)
             if self.is_on():
-                time.sleep(2)
+                time.sleep(4)   # 直後のキーは黙って捨てられる
                 return
         raise Failure("レコーダーの電源が入りませんでした")
 
@@ -304,13 +345,16 @@ class Recorder:
             raise Failure("レコーダーのIPが未設定です(設定)")
         if ":" not in host:
             host += ":64220"
-        headers = {"X-AV-Client-Info": 'av=5.0; mn="SlingerViewer";', "Connection": "close"}
+        headers = {"X-AV-Client-Info": f'av=5.0; mn="{client_name()}";', "Connection": "close"}
+        status = action.endswith('#X_GetPlayStatus"')
+        connected = False
         if body is not None:
             headers |= {"Content-Type": 'text/xml; charset="utf-8"', "SOAPACTION": action}
         c = http.client.HTTPConnection(host, timeout=5)   # つなぐまでは5秒、答えは20秒まで待つ
         try:
             c.connect()
-            c.sock.settimeout(20)
+            connected = True
+            c.sock.settimeout(6 if status else 20)
             c.request("GET" if body is None else "POST", path, body, headers)
             r = c.getresponse()
             answer = r.read().decode("utf-8", "replace")
@@ -318,9 +362,9 @@ class Recorder:
                 raise _failure(r.status, _number(answer, "errorCode"))
             return answer
         except (TimeoutError, socket.timeout):
-            raise Failure("レコーダーから応答がありません") from None
+            raise (Failure if connected and not status else Asleep)("レコーダーから応答がありません") from None
         except (OSError, ValueError, http.client.HTTPException) as e:
-            if isinstance(e, ConnectionRefusedError):
+            if not connected and isinstance(e, OSError) and not isinstance(e, socket.gaierror):
                 raise Asleep("レコーダーが眠っています。本体かリモコンで電源を入れてください") from None
             raise Failure(f"レコーダーにつながりません: {e}") from None
         finally:
@@ -328,7 +372,7 @@ class Recorder:
 
 
 class Asleep(Failure):
-    """受け口を閉じている(操作はまだ届いていないので、送り直してよい)"""
+    """眠っているらしい(操作はまだ届いていないので、起こして送り直してよい)"""
 
 
 def magic(mac: str) -> bytes:
